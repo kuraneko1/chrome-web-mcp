@@ -58,18 +58,30 @@ def test_browser_environment_cannot_fall_back_to_user_wayland_session(monkeypatc
 def test_shared_rate_limiter_reserves_slots_across_processes(tmp_path):
     db_path = tmp_path / "search-rate-limit.sqlite3"
     code = (
-        "import sys; "
+        "import sys, time; "
         "from chrome_web_mcp.server import SharedSearchRateLimiter; "
-        "print(SharedSearchRateLimiter(sys.argv[1], min_delay=1.0, max_delay=1.0).reserve_slot(), flush=True)"
+        "limiter = SharedSearchRateLimiter(sys.argv[1], min_delay=1.0, max_delay=1.0); "
+        "arrival = time.time(); "
+        "print(arrival, limiter.reserve_slot(), flush=True)"
     )
     env = dict(os.environ)
     first = subprocess.Popen([sys.executable, "-c", code, str(db_path)], stdout=subprocess.PIPE, text=True, env=env)
     second = subprocess.Popen([sys.executable, "-c", code, str(db_path)], stdout=subprocess.PIPE, text=True, env=env)
-    slots = sorted([float(first.communicate(timeout=10)[0]), float(second.communicate(timeout=10)[0])])
+    start_slots = []
+    for proc in (first, second):
+        arrival, wait = proc.communicate(timeout=10)[0].split()
+        start_slots.append(float(arrival) + float(wait))
+    start_slots.sort()
 
-    # >=0.5 (not the full 1.0 delay): process spawn skew on loaded hosts eats
-    # into the spacing, so assert ordering + substantial gap instead.
-    assert slots[1] - slots[0] >= 0.5
+    # Assert the limiter's actual invariant: the spacing of the reserved
+    # start slots (arrival + the wait reserve_slot returned). Each process
+    # stamps its own clock before reserving, so interpreter spawn skew
+    # cancels out instead of eating into the bound (see #11). With
+    # min_delay == max_delay == 1.0 the second start slot is the first +
+    # 1.0, or later if a process arrived after that slot was already due.
+    # The 0.01 margin only covers the sub-millisecond gap between a
+    # subprocess's own timestamp and the limiter's clock read.
+    assert start_slots[1] - start_slots[0] >= 0.99
 
 
 def test_google_challenge_is_detected_from_url_or_rendered_text():
